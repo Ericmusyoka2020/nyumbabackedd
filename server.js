@@ -1,4 +1,3 @@
-
 import dotenv from 'dotenv';
 dotenv.config();
 import express from 'express';
@@ -12,12 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
-const PAYHERO_URL = 'https://backend.payhero.co.ke/api/v2/payments';
-const PAYHERO_AUTH_TOKEN = (process.env.PAYHERO_AUTH_TOKEN || '').trim();
-const PAYHERO_ACCOUNT_ID = Number(process.env.PAYHERO_ACCOUNT_ID || 5932);
-const PAYHERO_CHANNEL_ID = Number(process.env.PAYHERO_CHANNEL_ID || 6905);
-const PAYHERO_CALLBACK_BASE_URL = (process.env.PAYHERO_CALLBACK_BASE_URL
-  || 'https://nyumbabackedd.onrender.com/api/payments/payhero-callback').replace(/\/+$/, '');
+const PAYMENT_GATEWAY_URL = (process.env.PAYMENT_GATEWAY_URL || 'https://parero.vercel.app').replace(/\/+$/, '');
 const TURSO_DATABASE_URL = process.env.TURSO_DATABASE_URL || 'file:./nyumba.db';
 const TURSO_AUTH_TOKEN = process.env.TURSO_AUTH_TOKEN || '';
 const JWT_SECRET = process.env.JWT_SECRET || crypto.createHash('sha256').update(String(TURSO_AUTH_TOKEN || 'nyumba-default-secret').slice(0, 64)).digest('hex');
@@ -102,46 +96,69 @@ async function fetchUpstreamJson(url, options = {}) {
   return { response, data };
 }
 
-async function initiatePayHeroPayment({ amount, phoneNumber, paymentId }) {
-  const missingSettings = [];
-  if (!PAYHERO_AUTH_TOKEN) missingSettings.push('PAYHERO_AUTH_TOKEN');
-  if (!Number.isInteger(PAYHERO_ACCOUNT_ID) || PAYHERO_ACCOUNT_ID < 1) missingSettings.push('PAYHERO_ACCOUNT_ID');
-  if (!Number.isInteger(PAYHERO_CHANNEL_ID) || PAYHERO_CHANNEL_ID < 1) missingSettings.push('PAYHERO_CHANNEL_ID');
-  if (missingSettings.length) {
-    const error = new Error(`PayHero payment setup is incomplete. Add ${missingSettings.join(', ')} to the API service environment; .env.example is only a template.`);
+async function initiateExternalPayment({ amount, phoneNumber }) {
+  let gatewayUrl;
+  try {
+    gatewayUrl = new URL(PAYMENT_GATEWAY_URL);
+  } catch {
+    const error = new Error('Payment gateway URL is invalid. Set PAYMENT_GATEWAY_URL to the external payment server.');
     error.status = 503;
     throw error;
   }
-  const externalReference = `LOD-${paymentId.replaceAll('-', '').slice(0, 24)}`;
-  const { response, data } = await fetchUpstreamJson(PAYHERO_URL, {
+  if (gatewayUrl.protocol !== 'https:') {
+    const error = new Error('Payment gateway URL must use HTTPS.');
+    error.status = 503;
+    throw error;
+  }
+  const { response, data } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/stk-push`, {
     timeoutMs: 20000,
     method: 'POST',
     headers: {
-      Authorization: PAYHERO_AUTH_TOKEN,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      account_id: PAYHERO_ACCOUNT_ID,
       amount: Number(amount),
       phone_number: normalizePhone(phoneNumber),
-      channel_id: PAYHERO_CHANNEL_ID,
-      provider: 'm-pesa',
-      external_reference: externalReference,
-      callback_url: `${PAYHERO_CALLBACK_BASE_URL}/${encodeURIComponent(paymentId)}/${payHeroCallbackToken(paymentId)}`,
     }),
   });
-  if (!response.ok || data.success === false) {
-    const error = new Error(String(data.message || data.error || `PayHero rejected the STK request (${response.status}).`).slice(0, 500));
+  if (!response.ok || data.success !== true) {
+    const error = new Error(String(data.message || data.error || `Payment gateway rejected the STK request (${response.status}).`).slice(0, 500));
     error.status = 502;
     throw error;
   }
   return {
-    externalReference,
-    checkoutRequestId: data.CheckoutRequestID || data.checkout_request_id || data.data?.CheckoutRequestID || data.data?.checkout_request_id || null,
-    merchantRequestId: data.MerchantRequestID || data.merchant_request_id || data.data?.MerchantRequestID || data.data?.merchant_request_id || null,
-    mpesaReceipt: data.MpesaReceiptNumber || data.mpesa_receipt || data.mpesa_token
-      || data.data?.MpesaReceiptNumber || data.data?.mpesa_receipt || data.data?.mpesa_token || null,
+    externalReference: data.external_reference || data.transaction_id || `LOD-${crypto.randomUUID().replaceAll('-', '').slice(0, 24)}`,
+    checkoutRequestId: data.CheckoutRequestID || data.checkout_request_id || null,
+    merchantRequestId: data.MerchantRequestID || data.merchant_request_id || null,
+    mpesaReceipt: data.MpesaReceiptNumber || data.mpesa_receipt || data.mpesa_token || null,
   };
+}
+
+async function refreshExternalPaymentStatus(table, payment) {
+  if (payment.status !== 'PENDING' || payment.result_code !== null && payment.result_code !== undefined) {
+    return payment;
+  }
+  const { response, data } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/status`, {
+    timeoutMs: 10000,
+  });
+  if (!response.ok) {
+    const error = new Error(String(data.message || data.error || `Payment status service returned ${response.status}.`).slice(0, 500));
+    error.status = 502;
+    throw error;
+  }
+  if (data.status !== true || !data.response || typeof data.response !== 'object') return payment;
+  const callback = data.response;
+  const resultCode = Number(callback.ResultCode ?? callback.result_code ?? callback.resultCode);
+  if (!Number.isInteger(resultCode)) return payment;
+  const resultDesc = String(callback.ResultDesc || callback.result_desc || callback.message || '').slice(0, 500);
+  const mpesaReceipt = getMpesaReceipt(callback, data);
+  await db.execute({
+    sql: `UPDATE ${table}
+          SET result_code = ?, result_desc = ?, mpesa_receipt = COALESCE(?, mpesa_receipt)
+          WHERE id = ? AND status = 'PENDING' AND result_code IS NULL`,
+    args: [resultCode, resultDesc, mpesaReceipt, payment.id],
+  });
+  return { ...payment, result_code: resultCode, result_desc: resultDesc, mpesa_receipt: mpesaReceipt || payment.mpesa_receipt };
 }
 
 app.get('/api/health', async (req, res) => {
@@ -1678,10 +1695,11 @@ app.post('/api/payments/payhero-callback/:id/:token', async (req, res) => {
 
   const resultDesc = String(callback.ResultDesc || callback.result_desc || callback.message || '').slice(0, 500);
   const mpesaReceipt = getMpesaReceipt(callback, req.body);
+  const nextStatus = resultCode === 0 ? 'SUCCESSFUL' : (resultCode === 1032 ? 'CANCELLED' : 'FAILED');
   await db.execute({
-    sql: `UPDATE ${matched.table} SET result_code = ?, result_desc = ?, mpesa_receipt = ?
+    sql: `UPDATE ${matched.table} SET result_code = ?, result_desc = ?, mpesa_receipt = COALESCE(?, mpesa_receipt), status = ?
           WHERE id = ? AND status = 'PENDING' AND result_code IS NULL`,
-    args: [resultCode, resultDesc, mpesaReceipt, paymentId],
+    args: [resultCode, resultDesc, mpesaReceipt, nextStatus, paymentId],
   });
   return res.json({ success: true, message: 'PayHero payment callback accepted.' });
 });
@@ -1713,7 +1731,7 @@ app.post('/api/guest/contact-payments', async (req, res) => {
     });
     let gatewayData;
     try {
-      gatewayData = await initiatePayHeroPayment({ amount, phoneNumber: phone, paymentId });
+      gatewayData = await initiateExternalPayment({ amount, phoneNumber: phone });
     } catch (error) {
       await db.execute({
         sql: `UPDATE guest_contact_payments SET status = 'FAILED', result_desc = ? WHERE id = ?`,
@@ -1751,11 +1769,12 @@ app.post('/api/guest/contact-payments', async (req, res) => {
 
 app.get('/api/guest/contact-payments/:id/verify', async (req, res) => {
   try {
-    const payment = (await db.execute({
+    let payment = (await db.execute({
       sql: 'SELECT * FROM guest_contact_payments WHERE id = ?',
       args: [req.params.id],
     })).rows[0];
     if (!payment) return res.status(404).json({ success: false, message: 'Payment not found.' });
+    payment = await refreshExternalPaymentStatus('guest_contact_payments', payment);
     if (payment.status === 'SUCCESSFUL') {
       return res.json({
         success: true,
@@ -1836,7 +1855,7 @@ app.post('/api/guest/donations', async (req, res) => {
     });
     let gatewayData;
     try {
-      gatewayData = await initiatePayHeroPayment({ amount, phoneNumber: phone, paymentId });
+      gatewayData = await initiateExternalPayment({ amount, phoneNumber: phone });
     } catch (error) {
       await db.execute({
         sql: `UPDATE guest_donations SET status = 'FAILED', result_desc = ? WHERE id = ?`,
@@ -1873,53 +1892,58 @@ app.post('/api/guest/donations', async (req, res) => {
 });
 
 app.get('/api/guest/donations/:id/verify', async (req, res) => {
-  const donation = (await db.execute({
-    sql: 'SELECT * FROM guest_donations WHERE id = ?',
-    args: [req.params.id],
-  })).rows[0];
-  if (!donation) return res.status(404).json({ success: false, message: 'Payment not found.' });
-  if (donation.status !== 'PENDING') {
+  try {
+    let donation = (await db.execute({
+      sql: 'SELECT * FROM guest_donations WHERE id = ?',
+      args: [req.params.id],
+    })).rows[0];
+    if (!donation) return res.status(404).json({ success: false, message: 'Payment not found.' });
+    donation = await refreshExternalPaymentStatus('guest_donations', donation);
+    if (donation.status !== 'PENDING') {
+      return res.json({
+        success: donation.status === 'SUCCESSFUL',
+        message: donation.status === 'SUCCESSFUL'
+          ? donation.result_desc
+          : paymentFailureReason(donation.result_code, donation.result_desc),
+        data: {
+          status: donation.status,
+          resultCode: donation.result_code,
+          transaction_id: `LOD-${donation.id.replaceAll('-', '').slice(0, 24)}`,
+          mpesa_token: donation.mpesa_receipt || null,
+        },
+      });
+    }
+    if (donation.result_code === null || donation.result_code === undefined) {
+      return res.json({
+        success: true,
+        data: {
+          status: 'PENDING',
+          transaction_id: `LOD-${donation.id.replaceAll('-', '').slice(0, 24)}`,
+          mpesa_token: donation.mpesa_receipt || null,
+        },
+      });
+    }
+    const resultCode = Number(donation.result_code);
+    const status = resultCode === 0 ? 'SUCCESSFUL' : resultCode === 1032 ? 'CANCELLED' : 'FAILED';
+    await db.execute({
+      sql: `UPDATE guest_donations SET status = ? WHERE id = ? AND status = 'PENDING'`,
+      args: [status, donation.id],
+    });
     return res.json({
-      success: donation.status === 'SUCCESSFUL',
-      message: donation.status === 'SUCCESSFUL'
+      success: status === 'SUCCESSFUL',
+      message: status === 'SUCCESSFUL'
         ? donation.result_desc
-        : paymentFailureReason(donation.result_code, donation.result_desc),
+        : paymentFailureReason(resultCode, donation.result_desc),
       data: {
-        status: donation.status,
-        resultCode: donation.result_code,
+        status,
+        resultCode,
         transaction_id: `LOD-${donation.id.replaceAll('-', '').slice(0, 24)}`,
         mpesa_token: donation.mpesa_receipt || null,
       },
     });
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.message || 'Payment verification error.' });
   }
-  if (donation.result_code === null || donation.result_code === undefined) {
-    return res.json({
-      success: true,
-      data: {
-        status: 'PENDING',
-        transaction_id: `LOD-${donation.id.replaceAll('-', '').slice(0, 24)}`,
-        mpesa_token: donation.mpesa_receipt || null,
-      },
-    });
-  }
-  const resultCode = Number(donation.result_code);
-  const status = resultCode === 0 ? 'SUCCESSFUL' : resultCode === 1032 ? 'CANCELLED' : 'FAILED';
-  await db.execute({
-    sql: `UPDATE guest_donations SET status = ? WHERE id = ? AND status = 'PENDING'`,
-    args: [status, donation.id],
-  });
-  return res.json({
-    success: status === 'SUCCESSFUL',
-    message: status === 'SUCCESSFUL'
-      ? donation.result_desc
-      : paymentFailureReason(resultCode, donation.result_desc),
-    data: {
-      status,
-      resultCode,
-      transaction_id: `LOD-${donation.id.replaceAll('-', '').slice(0, 24)}`,
-      mpesa_token: donation.mpesa_receipt || null,
-    },
-  });
 });
 
 app.post('/api/properties/:id/activity', optionalAuth, async (req, res) => {
@@ -2012,7 +2036,7 @@ app.post('/api/payments/initiate', requireAuth, async (req, res) => {
 
     let gatewayData;
     try {
-      gatewayData = await initiatePayHeroPayment({ amount, phoneNumber: phone, paymentId });
+      gatewayData = await initiateExternalPayment({ amount, phoneNumber: phone });
     } catch (error) {
       await db.execute({
         sql: `UPDATE payments SET status = 'FAILED', result_desc = ? WHERE id = ?`,
@@ -2051,11 +2075,12 @@ app.post('/api/payments/initiate', requireAuth, async (req, res) => {
 
 app.get('/api/payments/:id/verify', requireAuth, async (req, res) => {
   try {
-    const payment = (await db.execute({
+    let payment = (await db.execute({
       sql: 'SELECT * FROM payments WHERE id = ? AND user_id = ?',
       args: [req.params.id, req.user.id],
     })).rows[0];
     if (!payment) return res.status(404).json({ success: false, message: 'Payment not found' });
+    payment = await refreshExternalPaymentStatus('payments', payment);
     if (payment.status === 'SUCCESSFUL') {
       return res.json({
         success: true,
