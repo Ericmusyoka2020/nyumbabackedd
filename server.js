@@ -1,3 +1,4 @@
+
 import dotenv from 'dotenv';
 dotenv.config();
 import express from 'express';
@@ -11,7 +12,12 @@ import { fileURLToPath } from 'node:url';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
-const PAYMENT_GATEWAY_URL = process.env.PAYMENT_GATEWAY_URL || 'https://parero.vercel.app';
+const PAYHERO_URL = 'https://backend.payhero.co.ke/api/v2/payments';
+const PAYHERO_AUTH_TOKEN = (process.env.PAYHERO_AUTH_TOKEN || '').trim();
+const PAYHERO_ACCOUNT_ID = Number(process.env.PAYHERO_ACCOUNT_ID || 5932);
+const PAYHERO_CHANNEL_ID = Number(process.env.PAYHERO_CHANNEL_ID || 6905);
+const PAYHERO_CALLBACK_BASE_URL = (process.env.PAYHERO_CALLBACK_BASE_URL
+  || 'https://nyumbabackedd.onrender.com/api/payments/payhero-callback').replace(/\/+$/, '');
 const TURSO_DATABASE_URL = process.env.TURSO_DATABASE_URL || 'file:./nyumba.db';
 const TURSO_AUTH_TOKEN = process.env.TURSO_AUTH_TOKEN || '';
 const JWT_SECRET = process.env.JWT_SECRET || crypto.createHash('sha256').update(String(TURSO_AUTH_TOKEN || 'nyumba-default-secret').slice(0, 64)).digest('hex');
@@ -42,7 +48,6 @@ const PROPERTY_TYPES = [
 const DEFAULT_CONTACT_UNLOCK_PRICE = 20;
 const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || 'AIzaSyAfBJq5_iHwVjC6zRg1s7Rj6ivxCcIUE2w';
 const PAYMENT_CALLBACK_SECRET = process.env.PAYMENT_CALLBACK_SECRET || '';
-const PAYMENT_CALLBACK_URL = process.env.PAYMENT_CALLBACK_URL || 'https://nyumbabackedd.onrender.com/api/payments/callback';
 
 const db = createClient({
   url: TURSO_DATABASE_URL,
@@ -69,10 +74,11 @@ function isRemoteDisconnect(error) {
 }
 
 async function fetchUpstream(url, options = {}) {
+  const { timeoutMs = UPSTREAM_TIMEOUT_MS, ...requestOptions } = options;
   try {
     return await fetch(url, {
-      ...options,
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      ...requestOptions,
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     const code = error.cause?.code || error.name || 'UPSTREAM_ERROR';
@@ -95,6 +101,44 @@ async function fetchUpstreamJson(url, options = {}) {
     throw error;
   }
   return { response, data };
+}
+
+async function initiatePayHeroPayment({ amount, phoneNumber, paymentId }) {
+  if (!PAYHERO_AUTH_TOKEN || !Number.isInteger(PAYHERO_ACCOUNT_ID) || !Number.isInteger(PAYHERO_CHANNEL_ID)) {
+    const error = new Error('PayHero is missing server credentials. Set PAYHERO_AUTH_TOKEN, PAYHERO_ACCOUNT_ID, and PAYHERO_CHANNEL_ID in the API environment.');
+    error.status = 503;
+    throw error;
+  }
+  const externalReference = `LOD-${paymentId.replaceAll('-', '').slice(0, 24)}`;
+  const { response, data } = await fetchUpstreamJson(PAYHERO_URL, {
+    timeoutMs: 20000,
+    method: 'POST',
+    headers: {
+      Authorization: PAYHERO_AUTH_TOKEN,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      account_id: PAYHERO_ACCOUNT_ID,
+      amount: Number(amount),
+      phone_number: normalizePhone(phoneNumber),
+      channel_id: PAYHERO_CHANNEL_ID,
+      provider: 'm-pesa',
+      external_reference: externalReference,
+      callback_url: `${PAYHERO_CALLBACK_BASE_URL}/${encodeURIComponent(paymentId)}/${payHeroCallbackToken(paymentId)}`,
+    }),
+  });
+  if (!response.ok || data.success === false) {
+    const error = new Error(String(data.message || data.error || `PayHero rejected the STK request (${response.status}).`).slice(0, 500));
+    error.status = 502;
+    throw error;
+  }
+  return {
+    externalReference,
+    checkoutRequestId: data.CheckoutRequestID || data.checkout_request_id || data.data?.CheckoutRequestID || data.data?.checkout_request_id || null,
+    merchantRequestId: data.MerchantRequestID || data.merchant_request_id || data.data?.MerchantRequestID || data.data?.merchant_request_id || null,
+    mpesaReceipt: data.MpesaReceiptNumber || data.mpesa_receipt || data.mpesa_token
+      || data.data?.MpesaReceiptNumber || data.data?.mpesa_receipt || data.data?.mpesa_token || null,
+  };
 }
 
 app.get('/api/health', async (req, res) => {
@@ -138,6 +182,10 @@ function normalizePhone(raw) {
   if (digits.startsWith('254') && digits.length === 12) return digits;
   if ((digits.startsWith('7') || digits.startsWith('1')) && digits.length === 9) return '254' + digits;
   return digits;
+}
+
+function payHeroCallbackToken(paymentId) {
+  return crypto.createHmac('sha256', JWT_SECRET).update(`payhero-callback:${paymentId}`).digest('hex');
 }
 
 async function initDb() {
@@ -278,6 +326,7 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'PENDING',
       result_code INTEGER,
       result_desc TEXT,
+      mpesa_receipt TEXT,
       checkout_request_id TEXT,
       merchant_request_id TEXT,
       expires_at TEXT,
@@ -316,6 +365,7 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'PENDING',
       result_code INTEGER,
       result_desc TEXT,
+      mpesa_receipt TEXT,
       checkout_request_id TEXT,
       merchant_request_id TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -328,6 +378,7 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'PENDING',
       result_code INTEGER,
       result_desc TEXT,
+      mpesa_receipt TEXT,
       checkout_request_id TEXT,
       merchant_request_id TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -388,6 +439,9 @@ async function initDb() {
   if (!paymentColumns.includes('merchant_request_id')) {
     await db.execute('ALTER TABLE payments ADD COLUMN merchant_request_id TEXT');
   }
+  if (!paymentColumns.includes('mpesa_receipt')) {
+    await db.execute('ALTER TABLE payments ADD COLUMN mpesa_receipt TEXT');
+  }
   const guestPaymentColumns = (await db.execute('PRAGMA table_info(guest_contact_payments)')).rows.map((column) => column.name);
   if (!guestPaymentColumns.includes('checkout_request_id')) {
     await db.execute('ALTER TABLE guest_contact_payments ADD COLUMN checkout_request_id TEXT');
@@ -415,19 +469,42 @@ async function initDb() {
         status TEXT NOT NULL DEFAULT 'PENDING',
         result_code INTEGER,
         result_desc TEXT,
+        mpesa_receipt TEXT,
+        checkout_request_id TEXT,
+        merchant_request_id TEXT,
         expires_at TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       )`,
       `INSERT INTO payments_new (
         id, user_id, purpose, plan_id, priority_plan_id, property_id, pending_photo_data,
-        amount, currency, phone_number, status, result_code, result_desc, expires_at, created_at
+        amount, currency, phone_number, status, result_code, result_desc, mpesa_receipt,
+        checkout_request_id, merchant_request_id, expires_at, created_at
       ) SELECT
         id, user_id, purpose, plan_id, priority_plan_id, property_id, pending_photo_data,
-        amount, currency, phone_number, status, result_code, result_desc, expires_at, created_at
+        amount, currency, phone_number, status, result_code, result_desc, mpesa_receipt,
+        checkout_request_id, merchant_request_id, expires_at, created_at
       FROM payments`,
       'DROP TABLE payments',
       'ALTER TABLE payments_new RENAME TO payments',
     ], 'write');
+  }
+  const paymentColumnsAfterMigration = (await db.execute('PRAGMA table_info(payments)')).rows.map((column) => column.name);
+  if (!paymentColumnsAfterMigration.includes('mpesa_receipt')) {
+    await db.execute('ALTER TABLE payments ADD COLUMN mpesa_receipt TEXT');
+  }
+  const guestPaymentColumnsAfterMigration = (await db.execute('PRAGMA table_info(guest_contact_payments)')).rows.map((column) => column.name);
+  if (!guestPaymentColumnsAfterMigration.includes('mpesa_receipt')) {
+    await db.execute('ALTER TABLE guest_contact_payments ADD COLUMN mpesa_receipt TEXT');
+  }
+  const donationColumns = (await db.execute('PRAGMA table_info(guest_donations)')).rows.map((column) => column.name);
+  if (!donationColumns.includes('mpesa_receipt')) {
+    await db.execute('ALTER TABLE guest_donations ADD COLUMN mpesa_receipt TEXT');
+  }
+  if (!donationColumns.includes('checkout_request_id')) {
+    await db.execute('ALTER TABLE guest_donations ADD COLUMN checkout_request_id TEXT');
+  }
+  if (!donationColumns.includes('merchant_request_id')) {
+    await db.execute('ALTER TABLE guest_donations ADD COLUMN merchant_request_id TEXT');
   }
   await db.execute(`
     UPDATE properties
@@ -468,11 +545,23 @@ function contactUnlockPrice(property, config) {
 }
 
 function paymentFailureReason(resultCode, description) {
+  if (Number(resultCode) === 2001) return 'Wrong M-Pesa PIN entered. Check the PIN and try again.';
   const providerMessage = String(description || '').trim();
   if (providerMessage) return providerMessage;
   if (Number(resultCode) === 1032) return 'Payment was cancelled on your phone.';
-  if (Number(resultCode) === 2001) return 'M-Pesa rejected the PIN. Check the PIN and try again.';
   return `M-Pesa reported payment failure (result code ${resultCode}).`;
+}
+
+function getMpesaReceipt(callback, body) {
+  const items = callback.CallbackMetadata?.Item || callback.callback_metadata?.item || [];
+  const itemReceipt = Array.isArray(items)
+    ? items.find((item) => ['mpesareceiptnumber', 'mpesareceipt', 'mpesa_receipt', 'receipt', 'receipt_number']
+      .includes(String(item.Name || item.name || '').toLowerCase()))
+    : null;
+  const receipt = itemReceipt?.Value ?? itemReceipt?.value
+    ?? callback.MpesaReceiptNumber ?? callback.MpesaReceipt ?? callback.mpesa_receipt ?? callback.receipt_number
+    ?? body?.MpesaReceiptNumber ?? body?.MpesaReceipt ?? body?.mpesa_receipt ?? body?.receipt_number;
+  return receipt === undefined || receipt === null ? null : String(receipt).slice(0, 100);
 }
 
 function normalizeRentPricing(input, propertyTypes, fallback = {}) {
@@ -1606,20 +1695,71 @@ app.post('/api/payments/callback', async (req, res) => {
   }
 
   const resultDesc = String(callback.ResultDesc || callback.result_desc || callback.message || '').slice(0, 500);
+  const mpesaReceipt = getMpesaReceipt(callback, req.body);
   await db.execute({
-    sql: `UPDATE ${matched.table} SET result_code = ?, result_desc = ?
+    sql: `UPDATE ${matched.table} SET result_code = ?, result_desc = ?, mpesa_receipt = ?
           WHERE id = ? AND status = 'PENDING' AND result_code IS NULL`,
-    args: [resultCode, resultDesc, matched.row.id],
+    args: [resultCode, resultDesc, mpesaReceipt, matched.row.id],
   });
   return res.json({ success: true, message: 'Payment callback accepted.' });
+});
+
+app.post('/api/payments/payhero-callback/:id/:token', async (req, res) => {
+  const paymentId = String(req.params.id || '');
+  const expectedToken = Buffer.from(payHeroCallbackToken(paymentId));
+  const suppliedToken = Buffer.from(String(req.params.token || ''));
+  if (expectedToken.length !== suppliedToken.length || !crypto.timingSafeEqual(expectedToken, suppliedToken)) {
+    return res.status(401).json({ success: false, message: 'Invalid PayHero callback token.' });
+  }
+  const callback = req.body?.response || req.body?.Body?.stkCallback || req.body?.stkCallback || req.body || {};
+  const rawResultCode = callback.ResultCode ?? callback.result_code ?? callback.resultCode;
+  const resultCode = Number(rawResultCode);
+  if (!paymentId || !Number.isInteger(resultCode)) {
+    return res.status(400).json({ success: false, message: 'PayHero callback needs a payment ID and integer result code.' });
+  }
+
+  const tables = ['payments', 'guest_contact_payments', 'guest_donations'];
+  let matched = null;
+  for (const table of tables) {
+    const row = (await db.execute({
+      sql: `SELECT id, amount, phone_number, status, result_code FROM ${table} WHERE id = ?`,
+      args: [paymentId],
+    })).rows[0];
+    if (row) {
+      matched = { table, row };
+      break;
+    }
+  }
+  if (!matched) return res.status(404).json({ success: false, message: 'No matching payment was found for this PayHero callback.' });
+  if (matched.row.status !== 'PENDING') {
+    return res.json({ success: true, message: 'Payment callback was already processed.' });
+  }
+
+  const amount = callback.Amount ?? callback.amount;
+  const phone = callback.PhoneNumber ?? callback.phone_number;
+  if (amount !== undefined) {
+    const callbackAmount = Number(amount);
+    if (!Number.isFinite(callbackAmount) || Math.abs(callbackAmount - Number(matched.row.amount)) > 0.001) {
+      return res.status(409).json({ success: false, message: 'PayHero callback amount does not match the payment request.' });
+    }
+  }
+  if (phone !== undefined && normalizePhone(phone) !== normalizePhone(matched.row.phone_number)) {
+    return res.status(409).json({ success: false, message: 'PayHero callback phone number does not match the payment request.' });
+  }
+
+  const resultDesc = String(callback.ResultDesc || callback.result_desc || callback.message || '').slice(0, 500);
+  const mpesaReceipt = getMpesaReceipt(callback, req.body);
+  await db.execute({
+    sql: `UPDATE ${matched.table} SET result_code = ?, result_desc = ?, mpesa_receipt = ?
+          WHERE id = ? AND status = 'PENDING' AND result_code IS NULL`,
+    args: [resultCode, resultDesc, mpesaReceipt, paymentId],
+  });
+  return res.json({ success: true, message: 'PayHero payment callback accepted.' });
 });
 
 app.post('/api/guest/contact-payments', async (req, res) => {
   let paymentId = null;
   try {
-    if (!PAYMENT_CALLBACK_SECRET) {
-      return res.status(503).json({ success: false, message: 'Payment confirmation is not configured. Contact Lodora support.' });
-    }
     const propertyId = String(req.body?.property_id || '');
     const phone = normalizePhone(req.body?.phone_number);
     if (!/^(?:254)?[17]\d{8}$/.test(phone)) {
@@ -1642,33 +1782,33 @@ app.post('/api/guest/contact-payments', async (req, res) => {
             VALUES (?, ?, ?, ?, ?, 'CONTACT_AND_LOCATION_UNLOCK')`,
       args: [paymentId, property.id, property.title, amount, phone],
     });
-    const { response, data } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/stk-push`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
-      body: JSON.stringify({
-        amount,
-        phone_number: phone,
-        account_reference: paymentId,
-        callback_url: PAYMENT_CALLBACK_URL,
-      }),
-    });
-    if (!response.ok || !data.success) {
+    let gatewayData;
+    try {
+      gatewayData = await initiatePayHeroPayment({ amount, phoneNumber: phone, paymentId });
+    } catch (error) {
       await db.execute({
         sql: `UPDATE guest_contact_payments SET status = 'FAILED', result_desc = ? WHERE id = ?`,
-        args: [String(data.message || 'The payment provider rejected the payment prompt.').slice(0, 500), paymentId],
+        args: [String(error.message || 'PayHero rejected the payment prompt.').slice(0, 500), paymentId],
       });
-      return res.status(502).json({ success: false, message: data.message || 'The payment provider rejected the payment prompt.' });
+      return res.status(error.status || 502).json({ success: false, message: error.message || 'PayHero rejected the payment prompt.' });
     }
-    const gatewayData = data.data || data;
     await db.execute({
-      sql: `UPDATE guest_contact_payments SET checkout_request_id = ?, merchant_request_id = ? WHERE id = ?`,
-      args: [
-        gatewayData.CheckoutRequestID || gatewayData.checkout_request_id || null,
-        gatewayData.MerchantRequestID || gatewayData.merchant_request_id || null,
-        paymentId,
-      ],
+      sql: `UPDATE guest_contact_payments
+            SET checkout_request_id = ?, merchant_request_id = ?, mpesa_receipt = COALESCE(?, mpesa_receipt)
+            WHERE id = ?`,
+      args: [gatewayData.checkoutRequestId, gatewayData.merchantRequestId, gatewayData.mpesaReceipt, paymentId],
     });
-    return res.json({ success: true, message: 'Payment prompt sent.', data: { payment_id: paymentId, amount } });
+    return res.json({
+      success: true,
+      message: 'M-Pesa prompt sent. Check your phone and enter your PIN.',
+      data: {
+        payment_id: paymentId,
+        transaction_id: gatewayData.externalReference,
+        external_reference: gatewayData.externalReference,
+        mpesa_token: gatewayData.mpesaReceipt,
+        amount,
+      },
+    });
   } catch (error) {
     if (paymentId) {
       await db.execute({
@@ -1688,10 +1828,25 @@ app.get('/api/guest/contact-payments/:id/verify', async (req, res) => {
     })).rows[0];
     if (!payment) return res.status(404).json({ success: false, message: 'Payment not found.' });
     if (payment.status === 'SUCCESSFUL') {
-      return res.json({ success: true, data: { status: 'SUCCESSFUL', resultCode: 0 } });
+      return res.json({
+        success: true,
+        data: {
+          status: 'SUCCESSFUL',
+          resultCode: 0,
+          transaction_id: `LOD-${payment.id.replaceAll('-', '').slice(0, 24)}`,
+          mpesa_token: payment.mpesa_receipt || null,
+        },
+      });
     }
     if (payment.result_code === null || payment.result_code === undefined) {
-      return res.json({ success: true, data: { status: 'PENDING' } });
+      return res.json({
+        success: true,
+        data: {
+          status: 'PENDING',
+          transaction_id: `LOD-${payment.id.replaceAll('-', '').slice(0, 24)}`,
+          mpesa_token: payment.mpesa_receipt || null,
+        },
+      });
     }
     const resultCode = Number(payment.result_code);
     const resultDesc = paymentFailureReason(resultCode, payment.result_desc);
@@ -1700,14 +1855,31 @@ app.get('/api/guest/contact-payments/:id/verify', async (req, res) => {
         sql: `UPDATE guest_contact_payments SET status = 'SUCCESSFUL' WHERE id = ? AND status = 'PENDING'`,
         args: [payment.id],
       });
-      return res.json({ success: true, data: { status: 'SUCCESSFUL', resultCode } });
+      return res.json({
+        success: true,
+        data: {
+          status: 'SUCCESSFUL',
+          resultCode,
+          transaction_id: `LOD-${payment.id.replaceAll('-', '').slice(0, 24)}`,
+          mpesa_token: payment.mpesa_receipt || null,
+        },
+      });
     }
     const status = resultCode === 1032 ? 'CANCELLED' : 'FAILED';
     await db.execute({
       sql: 'UPDATE guest_contact_payments SET status = ? WHERE id = ? AND status = \'PENDING\'',
       args: [status, payment.id],
     });
-    return res.json({ success: false, message: resultDesc, data: { status, resultCode } });
+    return res.json({
+      success: false,
+      message: resultDesc,
+      data: {
+        status,
+        resultCode,
+        transaction_id: `LOD-${payment.id.replaceAll('-', '').slice(0, 24)}`,
+        mpesa_token: payment.mpesa_receipt || null,
+      },
+    });
   } catch (error) {
     return res.status(error.status || 500).json({ success: false, message: error.message || 'Payment verification error.' });
   }
@@ -1716,9 +1888,6 @@ app.get('/api/guest/contact-payments/:id/verify', async (req, res) => {
 app.post('/api/guest/donations', async (req, res) => {
   let paymentId = null;
   try {
-    if (!PAYMENT_CALLBACK_SECRET) {
-      return res.status(503).json({ success: false, message: 'Payment confirmation is not configured. Contact Lodora support.' });
-    }
     const purpose = String(req.body?.purpose || '');
     const amount = Number(req.body?.amount);
     const phone = normalizePhone(req.body?.phone_number);
@@ -1736,36 +1905,32 @@ app.post('/api/guest/donations', async (req, res) => {
       sql: `INSERT INTO guest_donations (id, purpose, amount, phone_number) VALUES (?, ?, ?, ?)`,
       args: [paymentId, purpose, amount, phone],
     });
-    const { response, data } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/stk-push`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
-      body: JSON.stringify({
-        amount,
-        phone_number: phone,
-        account_reference: paymentId,
-        callback_url: PAYMENT_CALLBACK_URL,
-      }),
-    });
-    if (!response.ok || !data.success) {
+    let gatewayData;
+    try {
+      gatewayData = await initiatePayHeroPayment({ amount, phoneNumber: phone, paymentId });
+    } catch (error) {
       await db.execute({
         sql: `UPDATE guest_donations SET status = 'FAILED', result_desc = ? WHERE id = ?`,
-        args: [String(data.message || 'The payment provider rejected the payment prompt.').slice(0, 500), paymentId],
+        args: [String(error.message || 'PayHero rejected the payment prompt.').slice(0, 500), paymentId],
       });
-      return res.status(502).json({ success: false, message: data.message || 'The payment provider rejected the payment prompt.' });
+      return res.status(error.status || 502).json({ success: false, message: error.message || 'PayHero rejected the payment prompt.' });
     }
-    const gatewayData = data.data || data;
     await db.execute({
-      sql: `UPDATE guest_donations SET checkout_request_id = ?, merchant_request_id = ? WHERE id = ?`,
-      args: [
-        gatewayData.CheckoutRequestID || gatewayData.checkout_request_id || null,
-        gatewayData.MerchantRequestID || gatewayData.merchant_request_id || null,
-        paymentId,
-      ],
+      sql: `UPDATE guest_donations
+            SET checkout_request_id = ?, merchant_request_id = ?, mpesa_receipt = COALESCE(?, mpesa_receipt)
+            WHERE id = ?`,
+      args: [gatewayData.checkoutRequestId, gatewayData.merchantRequestId, gatewayData.mpesaReceipt, paymentId],
     });
     return res.json({
       success: true,
-      message: 'Payment prompt sent.',
-      data: { payment_id: paymentId, amount },
+      message: 'M-Pesa prompt sent. Check your phone and enter your PIN.',
+      data: {
+        payment_id: paymentId,
+        transaction_id: gatewayData.externalReference,
+        external_reference: gatewayData.externalReference,
+        mpesa_token: gatewayData.mpesaReceipt,
+        amount,
+      },
     });
   } catch (error) {
     if (paymentId) {
@@ -1790,11 +1955,23 @@ app.get('/api/guest/donations/:id/verify', async (req, res) => {
       message: donation.status === 'SUCCESSFUL'
         ? donation.result_desc
         : paymentFailureReason(donation.result_code, donation.result_desc),
-      data: { status: donation.status, resultCode: donation.result_code },
+      data: {
+        status: donation.status,
+        resultCode: donation.result_code,
+        transaction_id: `LOD-${donation.id.replaceAll('-', '').slice(0, 24)}`,
+        mpesa_token: donation.mpesa_receipt || null,
+      },
     });
   }
   if (donation.result_code === null || donation.result_code === undefined) {
-    return res.json({ success: true, data: { status: 'PENDING' } });
+    return res.json({
+      success: true,
+      data: {
+        status: 'PENDING',
+        transaction_id: `LOD-${donation.id.replaceAll('-', '').slice(0, 24)}`,
+        mpesa_token: donation.mpesa_receipt || null,
+      },
+    });
   }
   const resultCode = Number(donation.result_code);
   const status = resultCode === 0 ? 'SUCCESSFUL' : resultCode === 1032 ? 'CANCELLED' : 'FAILED';
@@ -1807,7 +1984,12 @@ app.get('/api/guest/donations/:id/verify', async (req, res) => {
     message: status === 'SUCCESSFUL'
       ? donation.result_desc
       : paymentFailureReason(resultCode, donation.result_desc),
-    data: { status, resultCode },
+    data: {
+      status,
+      resultCode,
+      transaction_id: `LOD-${donation.id.replaceAll('-', '').slice(0, 24)}`,
+      mpesa_token: donation.mpesa_receipt || null,
+    },
   });
 });
 
@@ -1839,9 +2021,6 @@ app.post('/api/properties/:id/activity', optionalAuth, async (req, res) => {
 app.post('/api/payments/initiate', requireAuth, async (req, res) => {
   let paymentId = null;
   try {
-    if (!PAYMENT_CALLBACK_SECRET) {
-      return res.status(503).json({ success: false, message: 'Payment confirmation is not configured. Contact Lodora support.' });
-    }
     const { purpose, plan_id, priority_plan_id, property_id, phone_number, new_photo } = req.body;
     const phone = normalizePhone(phone_number || req.user.call_phone || req.user.phone);
     const cfg = await getConfig();
@@ -1902,31 +2081,34 @@ app.post('/api/payments/initiate', requireAuth, async (req, res) => {
       args: [paymentId, req.user.id, purpose, plan_id || null, priority_plan_id || null, property_id || null, new_photo || null, amount, phone],
     });
 
-    const { response: stkRes, data: stkData } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/stk-push`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
-      body: JSON.stringify({
-        amount,
-        phone_number: phone,
-        account_reference: paymentId,
-        callback_url: PAYMENT_CALLBACK_URL,
-      }),
-    });
-    if (!stkRes.ok || !stkData.success) {
-      await db.execute({ sql: `UPDATE payments SET status = 'FAILED' WHERE id = ?`, args: [paymentId] });
-      return res.status(502).json({ success: false, message: stkData.message || 'The payment provider rejected the payment prompt.' });
+    let gatewayData;
+    try {
+      gatewayData = await initiatePayHeroPayment({ amount, phoneNumber: phone, paymentId });
+    } catch (error) {
+      await db.execute({
+        sql: `UPDATE payments SET status = 'FAILED', result_desc = ? WHERE id = ?`,
+        args: [String(error.message || 'PayHero rejected the payment prompt.').slice(0, 500), paymentId],
+      });
+      return res.status(error.status || 502).json({ success: false, message: error.message || 'PayHero rejected the payment prompt.' });
     }
-    const gatewayData = stkData.data || stkData;
     await db.execute({
-      sql: `UPDATE payments SET checkout_request_id = ?, merchant_request_id = ? WHERE id = ?`,
-      args: [
-        gatewayData.CheckoutRequestID || gatewayData.checkout_request_id || null,
-        gatewayData.MerchantRequestID || gatewayData.merchant_request_id || null,
-        paymentId,
-      ],
+      sql: `UPDATE payments
+            SET checkout_request_id = ?, merchant_request_id = ?, mpesa_receipt = COALESCE(?, mpesa_receipt)
+            WHERE id = ?`,
+      args: [gatewayData.checkoutRequestId, gatewayData.merchantRequestId, gatewayData.mpesaReceipt, paymentId],
     });
 
-    return res.json({ success: true, message: 'STK Push sent', data: { payment_id: paymentId, amount } });
+    return res.json({
+      success: true,
+      message: 'M-Pesa prompt sent. Check your phone and enter your PIN.',
+      data: {
+        payment_id: paymentId,
+        transaction_id: gatewayData.externalReference,
+        external_reference: gatewayData.externalReference,
+        mpesa_token: gatewayData.mpesaReceipt,
+        amount,
+      },
+    });
   } catch (error) {
     if (paymentId) {
       await db.execute({
@@ -1946,7 +2128,15 @@ app.get('/api/payments/:id/verify', requireAuth, async (req, res) => {
     })).rows[0];
     if (!payment) return res.status(404).json({ success: false, message: 'Payment not found' });
     if (payment.status === 'SUCCESSFUL') {
-      return res.json({ success: true, data: { status: 'SUCCESSFUL', resultCode: 0 } });
+      return res.json({
+        success: true,
+        data: {
+          status: 'SUCCESSFUL',
+          resultCode: 0,
+          transaction_id: `LOD-${payment.id.replaceAll('-', '').slice(0, 24)}`,
+          mpesa_token: payment.mpesa_receipt || null,
+        },
+      });
     }
 
     if (payment.result_code !== null && payment.result_code !== undefined) {
@@ -2039,10 +2229,27 @@ app.get('/api/payments/:id/verify', requireAuth, async (req, res) => {
         args: [finalStatus, code, desc, payment.id],
       });
       const failureReason = paymentFailureReason(code, desc);
-      return res.json({ success: false, message: failureReason, data: { status: finalStatus, resultCode: code, resultDesc: failureReason } });
+      return res.json({
+        success: false,
+        message: failureReason,
+        data: {
+          status: finalStatus,
+          resultCode: code,
+          resultDesc: failureReason,
+          transaction_id: `LOD-${payment.id.replaceAll('-', '').slice(0, 24)}`,
+          mpesa_token: payment.mpesa_receipt || null,
+        },
+      });
     }
 
-    return res.json({ success: true, data: { status: 'PENDING' } });
+    return res.json({
+      success: true,
+      data: {
+        status: 'PENDING',
+        transaction_id: `LOD-${payment.id.replaceAll('-', '').slice(0, 24)}`,
+        mpesa_token: payment.mpesa_receipt || null,
+      },
+    });
   } catch (error) {
     return res.status(error.status || 500).json({ success: false, message: error.message || 'Verification error' });
   }
@@ -2066,7 +2273,7 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     SELECT guest.id, NULL AS user_id, 'CONTACT_UNLOCK' AS purpose, NULL AS plan_id,
            NULL AS priority_plan_id, guest.property_id, NULL AS pending_photo_data,
            guest.amount, 'KES' AS currency, guest.phone_number, guest.status,
-           guest.result_code, guest.result_desc, NULL AS expires_at, guest.created_at,
+           guest.result_code, guest.result_desc, guest.mpesa_receipt, NULL AS expires_at, guest.created_at,
            'Visitor (no account)' AS account_name,
            guest.reason AS payment_reason, guest.property_title
     FROM guest_contact_payments guest
@@ -2076,7 +2283,7 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     SELECT donation.id, NULL AS user_id, donation.purpose, NULL AS plan_id,
            NULL AS priority_plan_id, NULL AS property_id, NULL AS pending_photo_data,
            donation.amount, 'KES' AS currency, donation.phone_number, donation.status,
-           donation.result_code, donation.result_desc, NULL AS expires_at, donation.created_at,
+           donation.result_code, donation.result_desc, donation.mpesa_receipt, NULL AS expires_at, donation.created_at,
            'Visitor' AS account_name, donation.purpose AS payment_reason, NULL AS property_title
     FROM guest_donations donation
     ORDER BY donation.created_at DESC
