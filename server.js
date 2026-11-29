@@ -47,7 +47,6 @@ const PROPERTY_TYPES = [
 ];
 const DEFAULT_CONTACT_UNLOCK_PRICE = 20;
 const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || 'AIzaSyAfBJq5_iHwVjC6zRg1s7Rj6ivxCcIUE2w';
-const PAYMENT_CALLBACK_SECRET = process.env.PAYMENT_CALLBACK_SECRET || '';
 
 const db = createClient({
   url: TURSO_DATABASE_URL,
@@ -104,8 +103,12 @@ async function fetchUpstreamJson(url, options = {}) {
 }
 
 async function initiatePayHeroPayment({ amount, phoneNumber, paymentId }) {
-  if (!PAYHERO_AUTH_TOKEN || !Number.isInteger(PAYHERO_ACCOUNT_ID) || !Number.isInteger(PAYHERO_CHANNEL_ID)) {
-    const error = new Error('PayHero is missing server credentials. Set PAYHERO_AUTH_TOKEN, PAYHERO_ACCOUNT_ID, and PAYHERO_CHANNEL_ID in the API environment.');
+  const missingSettings = [];
+  if (!PAYHERO_AUTH_TOKEN) missingSettings.push('PAYHERO_AUTH_TOKEN');
+  if (!Number.isInteger(PAYHERO_ACCOUNT_ID) || PAYHERO_ACCOUNT_ID < 1) missingSettings.push('PAYHERO_ACCOUNT_ID');
+  if (!Number.isInteger(PAYHERO_CHANNEL_ID) || PAYHERO_CHANNEL_ID < 1) missingSettings.push('PAYHERO_CHANNEL_ID');
+  if (missingSettings.length) {
+    const error = new Error(`PayHero payment setup is incomplete. Add ${missingSettings.join(', ')} to the API service environment; .env.example is only a template.`);
     error.status = 503;
     throw error;
   }
@@ -1628,80 +1631,6 @@ app.get('/api/plans', async (req, res) => {
   const priorityPlans = (await db.execute('SELECT * FROM priority_plans WHERE is_active = 1 ORDER BY price ASC')).rows;
   const config = await getConfig();
   return res.json({ success: true, data: { plans: [], priorityPlans, config } });
-});
-
-app.post('/api/payments/callback', async (req, res) => {
-  if (!PAYMENT_CALLBACK_SECRET) {
-    return res.status(503).json({ success: false, message: 'Payment callback authentication is not configured.' });
-  }
-  const suppliedSecret = String(req.get('x-payment-callback-secret') || '');
-  const expected = Buffer.from(PAYMENT_CALLBACK_SECRET);
-  const supplied = Buffer.from(suppliedSecret);
-  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
-    return res.status(401).json({ success: false, message: 'Invalid payment callback credentials.' });
-  }
-
-  const callback = req.body?.Body?.stkCallback || req.body?.stkCallback || req.body || {};
-  const rawMetadataItems = callback.CallbackMetadata?.Item || callback.callback_metadata?.item || [];
-  const metadataItems = Array.isArray(rawMetadataItems) ? rawMetadataItems : [];
-  const metadata = Object.fromEntries(metadataItems.map((item) => [item.Name || item.name, item.Value ?? item.value]));
-  const paymentId = String(
-    callback.payment_id || callback.account_reference || callback.reference
-      || callback.transaction_reference || callback.external_reference || '',
-  );
-  const checkoutId = String(callback.CheckoutRequestID || callback.checkout_request_id || '');
-  const merchantId = String(callback.MerchantRequestID || callback.merchant_request_id || '');
-  const rawCode = callback.ResultCode ?? callback.result_code ?? callback.resultCode;
-  const resultCode = Number(rawCode);
-  if ((!paymentId && !checkoutId && !merchantId) || !Number.isInteger(resultCode)) {
-    return res.status(400).json({ success: false, message: 'Callback needs a payment reference and integer result code.' });
-  }
-
-  const references = [
-    { column: 'id', value: paymentId },
-    { column: 'checkout_request_id', value: checkoutId },
-    { column: 'merchant_request_id', value: merchantId },
-  ].filter((reference) => reference.value);
-  const tables = ['payments', 'guest_contact_payments', 'guest_donations'];
-  let matched = null;
-  for (const table of tables) {
-    for (const reference of references) {
-      const row = (await db.execute({
-        sql: `SELECT id, amount, phone_number, status, result_code FROM ${table} WHERE ${reference.column} = ?`,
-        args: [reference.value],
-      })).rows[0];
-      if (row) {
-        matched = { table, row };
-        break;
-      }
-    }
-    if (matched) break;
-  }
-  if (!matched) return res.status(404).json({ success: false, message: 'No matching payment was found for this callback.' });
-  if (matched.row.status !== 'PENDING') {
-    return res.json({ success: true, message: 'Payment callback was already processed.' });
-  }
-
-  const amount = metadata.Amount ?? callback.amount;
-  const phone = metadata.PhoneNumber ?? callback.phone_number;
-  if (amount !== undefined) {
-    const callbackAmount = Number(amount);
-    if (!Number.isFinite(callbackAmount) || Math.abs(callbackAmount - Number(matched.row.amount)) > 0.001) {
-      return res.status(409).json({ success: false, message: 'Callback amount does not match the payment request.' });
-    }
-  }
-  if (phone !== undefined && normalizePhone(phone) !== normalizePhone(matched.row.phone_number)) {
-    return res.status(409).json({ success: false, message: 'Callback phone number does not match the payment request.' });
-  }
-
-  const resultDesc = String(callback.ResultDesc || callback.result_desc || callback.message || '').slice(0, 500);
-  const mpesaReceipt = getMpesaReceipt(callback, req.body);
-  await db.execute({
-    sql: `UPDATE ${matched.table} SET result_code = ?, result_desc = ?, mpesa_receipt = ?
-          WHERE id = ? AND status = 'PENDING' AND result_code IS NULL`,
-    args: [resultCode, resultDesc, mpesaReceipt, matched.row.id],
-  });
-  return res.json({ success: true, message: 'Payment callback accepted.' });
 });
 
 app.post('/api/payments/payhero-callback/:id/:token', async (req, res) => {
