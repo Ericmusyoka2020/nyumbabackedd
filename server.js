@@ -1,4 +1,3 @@
-
 import dotenv from 'dotenv';
 dotenv.config();
 import express from 'express';
@@ -40,7 +39,10 @@ const PROPERTY_TYPES = [
   'Restaurant',
   'Students Hostel',
 ];
-const DEFAULT_CONTACT_UNLOCK_PRICES = Object.fromEntries(PROPERTY_TYPES.map((type) => [type, 10]));
+const DEFAULT_CONTACT_UNLOCK_PRICE = 20;
+const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || 'AIzaSyAfBJq5_iHwVjC6zRg1s7Rj6ivxCcIUE2w';
+const PAYMENT_CALLBACK_SECRET = process.env.PAYMENT_CALLBACK_SECRET || '';
+const PAYMENT_CALLBACK_URL = process.env.PAYMENT_CALLBACK_URL || 'https://nyumbabackedd.onrender.com/api/payments/callback';
 
 const db = createClient({
   url: TURSO_DATABASE_URL,
@@ -49,6 +51,7 @@ const db = createClient({
 
 app.use(helmet());
 const allowedOrigins = [
+  'https://house.stackcrafta.com',
   'https://house.stackcrafts.com',
   'https://rent.stackcrafts.com',
   'https://main.xyz',
@@ -146,6 +149,7 @@ async function initDb() {
       email TEXT NOT NULL UNIQUE,
       phone TEXT,
       password_hash TEXT NOT NULL,
+      firebase_uid TEXT UNIQUE,
       role TEXT NOT NULL DEFAULT 'AGENT' CHECK (role IN ('USER', 'AGENT', 'ADMIN')),
       call_phone TEXT UNIQUE,
       whatsapp_phone TEXT UNIQUE,
@@ -172,7 +176,7 @@ async function initDb() {
       ('free_posts_allowed', '5'),
       ('free_post_duration_days', '14'),
       ('add_photo_price', '30'),
-      ('contact_unlock_prices', '${JSON.stringify(DEFAULT_CONTACT_UNLOCK_PRICES)}')`,
+      ('default_contact_unlock_price', '${DEFAULT_CONTACT_UNLOCK_PRICE}')`,
     `UPDATE system_config SET value = '5' WHERE key = 'free_posts_allowed' AND value = '1'`,
     `CREATE TABLE IF NOT EXISTS plans (
       id TEXT PRIMARY KEY,
@@ -248,6 +252,9 @@ async function initDb() {
       contact_phone TEXT NOT NULL DEFAULT '',
       contact_whatsapp TEXT NOT NULL DEFAULT '',
       contact_hidden INTEGER NOT NULL DEFAULT 0,
+      contact_unlock_price REAL,
+      rejection_reason TEXT NOT NULL DEFAULT '',
+      repost_count INTEGER NOT NULL DEFAULT 0,
       approval_status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (approval_status IN ('PENDING_APPROVAL', 'APPROVED', 'REJECTED')),
       availability_status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (availability_status IN ('AVAILABLE', 'OCCUPIED', 'PAUSED', 'EXPIRED', 'PENDING_APPROVAL')),
       priority_score INTEGER NOT NULL DEFAULT 1,
@@ -271,6 +278,8 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'PENDING',
       result_code INTEGER,
       result_desc TEXT,
+      checkout_request_id TEXT,
+      merchant_request_id TEXT,
       expires_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`,
@@ -307,6 +316,20 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'PENDING',
       result_code INTEGER,
       result_desc TEXT,
+      checkout_request_id TEXT,
+      merchant_request_id TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
+    `CREATE TABLE IF NOT EXISTS guest_donations (
+      id TEXT PRIMARY KEY,
+      purpose TEXT NOT NULL CHECK (purpose IN ('SUPPORT_LODORA', 'COFFEE')),
+      amount REAL NOT NULL,
+      phone_number TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      result_code INTEGER,
+      result_desc TEXT,
+      checkout_request_id TEXT,
+      merchant_request_id TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`,
     `CREATE TABLE IF NOT EXISTS property_activity_notifications (
@@ -328,6 +351,10 @@ async function initDb() {
   if (!usersColumns.includes('password_hash')) {
     await db.execute('ALTER TABLE users ADD COLUMN password_hash TEXT');
   }
+  if (!usersColumns.includes('firebase_uid')) {
+    await db.execute('ALTER TABLE users ADD COLUMN firebase_uid TEXT');
+    await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_firebase_uid_unique ON users(firebase_uid)');
+  }
   const propertyColumns = (await db.execute('PRAGMA table_info(properties)')).rows.map((column) => column.name);
   const subscriptionColumns = (await db.execute('PRAGMA table_info(subscriptions)')).rows.map((column) => column.name);
   if (!subscriptionColumns.includes('source_label')) {
@@ -344,6 +371,29 @@ async function initDb() {
   }
   if (!propertyColumns.includes('contact_hidden')) {
     await db.execute('ALTER TABLE properties ADD COLUMN contact_hidden INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!propertyColumns.includes('contact_unlock_price')) {
+    await db.execute('ALTER TABLE properties ADD COLUMN contact_unlock_price REAL');
+  }
+  if (!propertyColumns.includes('rejection_reason')) {
+    await db.execute("ALTER TABLE properties ADD COLUMN rejection_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!propertyColumns.includes('repost_count')) {
+    await db.execute('ALTER TABLE properties ADD COLUMN repost_count INTEGER NOT NULL DEFAULT 0');
+  }
+  const paymentColumns = (await db.execute('PRAGMA table_info(payments)')).rows.map((column) => column.name);
+  if (!paymentColumns.includes('checkout_request_id')) {
+    await db.execute('ALTER TABLE payments ADD COLUMN checkout_request_id TEXT');
+  }
+  if (!paymentColumns.includes('merchant_request_id')) {
+    await db.execute('ALTER TABLE payments ADD COLUMN merchant_request_id TEXT');
+  }
+  const guestPaymentColumns = (await db.execute('PRAGMA table_info(guest_contact_payments)')).rows.map((column) => column.name);
+  if (!guestPaymentColumns.includes('checkout_request_id')) {
+    await db.execute('ALTER TABLE guest_contact_payments ADD COLUMN checkout_request_id TEXT');
+  }
+  if (!guestPaymentColumns.includes('merchant_request_id')) {
+    await db.execute('ALTER TABLE guest_contact_payments ADD COLUMN merchant_request_id TEXT');
   }
   if (!propertyColumns.includes('priority_plan_price')) {
     await db.execute('ALTER TABLE properties ADD COLUMN priority_plan_price REAL NOT NULL DEFAULT 0');
@@ -394,24 +444,10 @@ async function initDb() {
     SET phone = COALESCE(NULLIF(phone, ''), NULLIF(call_phone, ''), whatsapp_phone)
     WHERE phone IS NULL OR phone = ''
   `);
-  const config = await getConfig();
-  let contactPrices = {};
-  try {
-    contactPrices = JSON.parse(config.contact_unlock_prices || '{}');
-  } catch {
-    console.error('Stored contact unlock prices are invalid JSON; preserving them for admin review.');
-  }
-  if (contactPrices && typeof contactPrices === 'object' && !Array.isArray(contactPrices)) {
-    const migratedPrices = Object.fromEntries(PROPERTY_TYPES.map((type) => [
-      type,
-      Number(contactPrices[type]) > 0 ? Number(contactPrices[type]) : 10,
-    ]));
-    await db.execute({
-      sql: `INSERT INTO system_config (key, value) VALUES ('contact_unlock_prices', ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      args: [JSON.stringify(migratedPrices)],
-    });
-  }
+  await db.execute({
+    sql: `INSERT OR IGNORE INTO system_config (key, value) VALUES ('default_contact_unlock_price', ?)`,
+    args: [String(DEFAULT_CONTACT_UNLOCK_PRICE)],
+  });
 }
 
 function slugify(str) {
@@ -422,25 +458,13 @@ function normalizePropertyTypes(input, fallbackType = '') {
   const requested = Array.isArray(input) ? input : [fallbackType];
   return [...new Set(requested
     .map((type) => String(type || '').trim())
-    .filter((type) => PROPERTY_TYPES.includes(type)))];
+    .filter((type) => (PROPERTY_TYPES.includes(type) || (type.length > 0 && type.length <= 80))
+      && type !== 'Other'))];
 }
 
 function contactUnlockPrice(property, config) {
-  let prices = {};
-  let storedTypes = [];
-  try {
-    prices = JSON.parse(config.contact_unlock_prices || '{}');
-  } catch {
-    console.error('The configured contact unlock prices are not valid JSON.');
-  }
-  try {
-    storedTypes = JSON.parse(property.property_types_json || '[]');
-  } catch {
-    console.error(`Listing ${property.id} has invalid property type data.`);
-  }
-  const type = normalizePropertyTypes(storedTypes, property.property_type)[0] || property.property_type;
-  const price = Number(prices[type] ?? DEFAULT_CONTACT_UNLOCK_PRICES[type] ?? 10);
-  return Number.isFinite(price) && price >= 1 ? price : 10;
+  const price = Number(property.contact_unlock_price ?? config.default_contact_unlock_price ?? DEFAULT_CONTACT_UNLOCK_PRICE);
+  return Number.isFinite(price) && price >= 1 ? price : DEFAULT_CONTACT_UNLOCK_PRICE;
 }
 
 function normalizeRentPricing(input, propertyTypes, fallback = {}) {
@@ -730,6 +754,103 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
+app.post('/api/auth/firebase-session', async (req, res) => {
+  try {
+    const idToken = String(req.body?.id_token || '');
+    if (!idToken || idToken.length > 5000) {
+      return res.status(400).json({ success: false, message: 'A valid Firebase sign-in token is required.' });
+    }
+
+    const { response, data } = await fetchUpstreamJson(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      },
+    );
+    const firebaseUser = data.users?.[0];
+    if (!response.ok || !firebaseUser?.localId || !firebaseUser.email || !firebaseUser.emailVerified) {
+      return res.status(401).json({
+        success: false,
+        message: 'Verify your email address in Firebase before signing in to Lodora.',
+      });
+    }
+
+    const email = String(firebaseUser.email).toLowerCase().trim();
+    const uid = String(firebaseUser.localId);
+    const firebaseMatch = (await db.execute({
+      sql: 'SELECT * FROM users WHERE firebase_uid = ?',
+      args: [uid],
+    })).rows[0];
+    const emailMatch = firebaseMatch ? null : (await db.execute({
+      sql: 'SELECT * FROM users WHERE email = ?',
+      args: [email],
+    })).rows[0];
+    const existing = firebaseMatch || emailMatch;
+    if (existing?.firebase_uid && existing.firebase_uid !== uid) {
+      return res.status(409).json({ success: false, message: 'This email is already linked to a different Firebase account.' });
+    }
+    if (existing && existing.email !== email) {
+      const emailOwner = (await db.execute({
+        sql: 'SELECT id FROM users WHERE email = ? AND id != ?',
+        args: [email, existing.id],
+      })).rows[0];
+      if (emailOwner) {
+        return res.status(409).json({ success: false, message: 'This Firebase email is already in use by another Lodora account.' });
+      }
+    }
+
+    const suppliedPhone = String(req.body?.phone || '').trim();
+    const phone = suppliedPhone ? normalizePhone(suppliedPhone) : '';
+    if (suppliedPhone && !/^(?:254)?[17]\d{8}$/.test(phone)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid Kenyan mobile number.' });
+    }
+    const fullName = String(req.body?.full_name || firebaseUser.displayName || email.split('@')[0]).trim().slice(0, 120);
+    let userId = existing?.id;
+    if (existing) {
+      await db.execute({
+        sql: `UPDATE users SET firebase_uid = ?, email = ?, full_name = ?,
+              phone = COALESCE(NULLIF(phone, ''), NULLIF(?, '')),
+              call_phone = COALESCE(NULLIF(call_phone, ''), NULLIF(?, '')),
+              whatsapp_phone = COALESCE(NULLIF(whatsapp_phone, ''), NULLIF(?, ''))
+              WHERE id = ?`,
+        args: [uid, email, fullName || existing.full_name, phone, phone, phone, existing.id],
+      });
+    } else {
+      userId = crypto.randomUUID();
+      await db.execute({
+        sql: `INSERT INTO users (id, full_name, email, phone, call_phone, whatsapp_phone, password_hash, firebase_uid, role)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'AGENT')`,
+        args: [
+          userId, fullName || 'Member', email, phone || null, phone || null, phone || null,
+          hashPassword(crypto.randomUUID()), uid,
+        ],
+      });
+    }
+
+    const user = (await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [userId] })).rows[0];
+    if (user.is_suspended) {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        email,
+        message: 'This account is suspended. Submit a review request to the admin.',
+      });
+    }
+    return res.json({
+      success: true,
+      data: { user: safeUser(user), token: issueToken(user.id, user.role) },
+    });
+  } catch (error) {
+    console.error('Firebase account session could not be created:', error.message);
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || 'Could not verify the Firebase account.',
+    });
+  }
+});
+
 app.post('/api/auth/suspension-review', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const message = String(req.body?.message || '').trim();
@@ -956,7 +1077,7 @@ app.get('/api/properties/:id', optionalAuth, async (req, res) => {
       sql: `SELECT id, title, property_type, property_types_json, type_pricing_json, owner_name, estate, town, county, min_rent, max_rent,
                    rent_period, availability_status,
                    contact_phone, contact_whatsapp,
-                   expires_at, contact_hidden, pin_lat, pin_lng, pin_label, description, target_tenants_desc, images_json
+                   expires_at, contact_hidden, contact_unlock_price, pin_lat, pin_lng, pin_label, description, target_tenants_desc, images_json
             FROM properties
             WHERE id = ? AND approval_status = 'APPROVED'
               AND availability_status IN ('AVAILABLE', 'OCCUPIED')`,
@@ -1034,7 +1155,7 @@ app.get('/api/properties', async (req, res) => {
                    rent_period, availability_status,
                    CASE WHEN expires_at > ? AND contact_hidden = 0 THEN contact_phone ELSE NULL END AS contact_phone,
                    CASE WHEN expires_at > ? AND contact_hidden = 0 THEN contact_whatsapp ELSE NULL END AS contact_whatsapp,
-                   expires_at, contact_hidden, priority_score, priority_label, priority_expires_at,
+                   expires_at, contact_hidden, contact_unlock_price, priority_score, priority_label, priority_expires_at,
                    CASE WHEN expires_at > ? AND contact_hidden = 0 THEN pin_lat ELSE NULL END AS pin_lat,
                    CASE WHEN expires_at > ? AND contact_hidden = 0 THEN pin_lng ELSE NULL END AS pin_lng,
                    pin_label,
@@ -1060,7 +1181,7 @@ app.get('/api/properties/:id/contact', optionalAuth, async (req, res) => {
   try {
     const property = (await db.execute({
       sql: `SELECT id, property_type, property_types_json, contact_phone, contact_whatsapp,
-                   contact_hidden, expires_at
+                   contact_hidden, contact_unlock_price, expires_at
             FROM properties
             WHERE id = ? AND approval_status = 'APPROVED'
               AND availability_status IN ('AVAILABLE', 'OCCUPIED')`,
@@ -1225,6 +1346,10 @@ app.put('/api/user/properties/:id', requireAuth, async (req, res) => {
     if (!existing) return res.status(404).json({ success: false, message: 'House not found' });
 
     const b = req.body || {};
+    const repost = b.repost === true;
+    if (repost && (existing.approval_status !== 'REJECTED' || Number(existing.repost_count || 0) >= 1)) {
+      return res.status(409).json({ success: false, message: 'This listing is not eligible for another repost.' });
+    }
     const propertyTypes = b.property_types !== undefined
       ? normalizePropertyTypes(b.property_types, b.property_type)
       : normalizePropertyTypes(JSON.parse(existing.property_types_json || '[]'), existing.property_type);
@@ -1301,7 +1426,11 @@ app.put('/api/user/properties/:id', requireAuth, async (req, res) => {
           ELSE availability_status
         END,
         county = ?, town = ?, estate = ?, pin_lat = ?, pin_lng = ?, pin_label = ?,
-        images_json = ?
+        images_json = ?,
+        approval_status = CASE WHEN ? = 1 THEN 'PENDING_APPROVAL' ELSE approval_status END,
+        availability_status = CASE WHEN ? = 1 THEN 'PENDING_APPROVAL' ELSE availability_status END,
+        rejection_reason = CASE WHEN ? = 1 THEN '' ELSE rejection_reason END,
+        repost_count = CASE WHEN ? = 1 THEN repost_count + 1 ELSE repost_count END
         WHERE id = ? AND owner_id = ?`,
       args: [
         b.title !== undefined ? String(b.title).trim() : existing.title,
@@ -1320,11 +1449,18 @@ app.put('/api/user/properties/:id', requireAuth, async (req, res) => {
         b.pin_lng !== undefined && b.pin_lng !== '' ? Number(b.pin_lng) : existing.pin_lng,
         b.pin_label !== undefined ? String(b.pin_label).trim() : existing.pin_label,
         JSON.stringify(finalImgs),
+        repost ? 1 : 0,
+        repost ? 1 : 0,
+        repost ? 1 : 0,
+        repost ? 1 : 0,
         req.params.id, req.user.id,
       ],
     });
 
-    return res.json({ success: true, message: 'House details updated' });
+    return res.json({
+      success: true,
+      message: repost ? 'Corrected listing was reposted for admin approval.' : 'House details updated',
+    });
   } catch {
     return res.status(500).json({ success: false, message: 'Failed to update house' });
   }
@@ -1396,16 +1532,92 @@ app.get('/api/plans', async (req, res) => {
   return res.json({ success: true, data: { plans: [], priorityPlans, config } });
 });
 
+app.post('/api/payments/callback', async (req, res) => {
+  if (!PAYMENT_CALLBACK_SECRET) {
+    return res.status(503).json({ success: false, message: 'Payment callback authentication is not configured.' });
+  }
+  const suppliedSecret = String(req.get('x-payment-callback-secret') || '');
+  const expected = Buffer.from(PAYMENT_CALLBACK_SECRET);
+  const supplied = Buffer.from(suppliedSecret);
+  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
+    return res.status(401).json({ success: false, message: 'Invalid payment callback credentials.' });
+  }
+
+  const callback = req.body?.Body?.stkCallback || req.body?.stkCallback || req.body || {};
+  const rawMetadataItems = callback.CallbackMetadata?.Item || callback.callback_metadata?.item || [];
+  const metadataItems = Array.isArray(rawMetadataItems) ? rawMetadataItems : [];
+  const metadata = Object.fromEntries(metadataItems.map((item) => [item.Name || item.name, item.Value ?? item.value]));
+  const paymentId = String(
+    callback.payment_id || callback.account_reference || callback.reference
+      || callback.transaction_reference || callback.external_reference || '',
+  );
+  const checkoutId = String(callback.CheckoutRequestID || callback.checkout_request_id || '');
+  const merchantId = String(callback.MerchantRequestID || callback.merchant_request_id || '');
+  const rawCode = callback.ResultCode ?? callback.result_code ?? callback.resultCode;
+  const resultCode = Number(rawCode);
+  if ((!paymentId && !checkoutId && !merchantId) || !Number.isInteger(resultCode)) {
+    return res.status(400).json({ success: false, message: 'Callback needs a payment reference and integer result code.' });
+  }
+
+  const references = [
+    { column: 'id', value: paymentId },
+    { column: 'checkout_request_id', value: checkoutId },
+    { column: 'merchant_request_id', value: merchantId },
+  ].filter((reference) => reference.value);
+  const tables = ['payments', 'guest_contact_payments', 'guest_donations'];
+  let matched = null;
+  for (const table of tables) {
+    for (const reference of references) {
+      const row = (await db.execute({
+        sql: `SELECT id, amount, phone_number, status, result_code FROM ${table} WHERE ${reference.column} = ?`,
+        args: [reference.value],
+      })).rows[0];
+      if (row) {
+        matched = { table, row };
+        break;
+      }
+    }
+    if (matched) break;
+  }
+  if (!matched) return res.status(404).json({ success: false, message: 'No matching payment was found for this callback.' });
+  if (matched.row.status !== 'PENDING') {
+    return res.json({ success: true, message: 'Payment callback was already processed.' });
+  }
+
+  const amount = metadata.Amount ?? callback.amount;
+  const phone = metadata.PhoneNumber ?? callback.phone_number;
+  if (amount !== undefined) {
+    const callbackAmount = Number(amount);
+    if (!Number.isFinite(callbackAmount) || Math.abs(callbackAmount - Number(matched.row.amount)) > 0.001) {
+      return res.status(409).json({ success: false, message: 'Callback amount does not match the payment request.' });
+    }
+  }
+  if (phone !== undefined && normalizePhone(phone) !== normalizePhone(matched.row.phone_number)) {
+    return res.status(409).json({ success: false, message: 'Callback phone number does not match the payment request.' });
+  }
+
+  const resultDesc = String(callback.ResultDesc || callback.result_desc || callback.message || '').slice(0, 500);
+  await db.execute({
+    sql: `UPDATE ${matched.table} SET result_code = ?, result_desc = ?
+          WHERE id = ? AND status = 'PENDING' AND result_code IS NULL`,
+    args: [resultCode, resultDesc, matched.row.id],
+  });
+  return res.json({ success: true, message: 'Payment callback accepted.' });
+});
+
 app.post('/api/guest/contact-payments', async (req, res) => {
   let paymentId = null;
   try {
+    if (!PAYMENT_CALLBACK_SECRET) {
+      return res.status(503).json({ success: false, message: 'Payment confirmation is not configured. Contact Lodora support.' });
+    }
     const propertyId = String(req.body?.property_id || '');
     const phone = normalizePhone(req.body?.phone_number);
     if (!/^(?:254)?[17]\d{8}$/.test(phone)) {
       return res.status(400).json({ success: false, message: 'Enter a valid Kenyan mobile number for the payment prompt.' });
     }
     const property = (await db.execute({
-      sql: `SELECT id, title, property_type, property_types_json, contact_hidden, expires_at
+      sql: `SELECT id, title, property_type, property_types_json, contact_hidden, contact_unlock_price, expires_at
             FROM properties WHERE id = ? AND approval_status = 'APPROVED'
               AND availability_status IN ('AVAILABLE', 'OCCUPIED')`,
       args: [propertyId],
@@ -1424,7 +1636,12 @@ app.post('/api/guest/contact-payments', async (req, res) => {
     const { response, data } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/stk-push`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
-      body: JSON.stringify({ amount, phone_number: phone }),
+      body: JSON.stringify({
+        amount,
+        phone_number: phone,
+        account_reference: paymentId,
+        callback_url: PAYMENT_CALLBACK_URL,
+      }),
     });
     if (!response.ok || !data.success) {
       await db.execute({
@@ -1433,6 +1650,15 @@ app.post('/api/guest/contact-payments', async (req, res) => {
       });
       return res.status(502).json({ success: false, message: data.message || 'The payment provider rejected the payment prompt.' });
     }
+    const gatewayData = data.data || data;
+    await db.execute({
+      sql: `UPDATE guest_contact_payments SET checkout_request_id = ?, merchant_request_id = ? WHERE id = ?`,
+      args: [
+        gatewayData.CheckoutRequestID || gatewayData.checkout_request_id || null,
+        gatewayData.MerchantRequestID || gatewayData.merchant_request_id || null,
+        paymentId,
+      ],
+    });
     return res.json({ success: true, message: 'Payment prompt sent.', data: { payment_id: paymentId, amount } });
   } catch (error) {
     if (paymentId) {
@@ -1455,30 +1681,121 @@ app.get('/api/guest/contact-payments/:id/verify', async (req, res) => {
     if (payment.status === 'SUCCESSFUL') {
       return res.json({ success: true, data: { status: 'SUCCESSFUL', resultCode: 0 } });
     }
-    const { data } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/status`, {
-      headers: { 'ngrok-skip-browser-warning': 'true' },
-    });
-    if (data.status !== true || !data.response) {
+    if (payment.result_code === null || payment.result_code === undefined) {
       return res.json({ success: true, data: { status: 'PENDING' } });
     }
-    const resultCode = Number(data.response.ResultCode);
-    const resultDesc = String(data.response.ResultDesc || '');
+    const resultCode = Number(payment.result_code);
+    const resultDesc = String(payment.result_desc || '');
     if (resultCode === 0) {
       await db.execute({
-        sql: `UPDATE guest_contact_payments SET status = 'SUCCESSFUL', result_code = ?, result_desc = ? WHERE id = ? AND status = 'PENDING'`,
-        args: [resultCode, resultDesc, payment.id],
+        sql: `UPDATE guest_contact_payments SET status = 'SUCCESSFUL' WHERE id = ? AND status = 'PENDING'`,
+        args: [payment.id],
       });
       return res.json({ success: true, data: { status: 'SUCCESSFUL', resultCode } });
     }
     const status = resultCode === 1032 ? 'CANCELLED' : 'FAILED';
     await db.execute({
-      sql: 'UPDATE guest_contact_payments SET status = ?, result_code = ?, result_desc = ? WHERE id = ?',
-      args: [status, resultCode, resultDesc, payment.id],
+      sql: 'UPDATE guest_contact_payments SET status = ? WHERE id = ? AND status = \'PENDING\'',
+      args: [status, payment.id],
     });
     return res.json({ success: false, message: resultDesc, data: { status, resultCode } });
   } catch (error) {
     return res.status(error.status || 500).json({ success: false, message: error.message || 'Payment verification error.' });
   }
+});
+
+app.post('/api/guest/donations', async (req, res) => {
+  let paymentId = null;
+  try {
+    if (!PAYMENT_CALLBACK_SECRET) {
+      return res.status(503).json({ success: false, message: 'Payment confirmation is not configured. Contact Lodora support.' });
+    }
+    const purpose = String(req.body?.purpose || '');
+    const amount = Number(req.body?.amount);
+    const phone = normalizePhone(req.body?.phone_number);
+    if (!['SUPPORT_LODORA', 'COFFEE'].includes(purpose)) {
+      return res.status(400).json({ success: false, message: 'Choose Support Lodora or Buy a cup of coffee.' });
+    }
+    if (!Number.isInteger(amount) || amount < 1 || amount > 1000000) {
+      return res.status(400).json({ success: false, message: 'Enter an amount between KES 1 and KES 1,000,000.' });
+    }
+    if (!/^(?:254)?[17]\d{8}$/.test(phone)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid Kenyan mobile number for the payment prompt.' });
+    }
+    paymentId = crypto.randomUUID();
+    await db.execute({
+      sql: `INSERT INTO guest_donations (id, purpose, amount, phone_number) VALUES (?, ?, ?, ?)`,
+      args: [paymentId, purpose, amount, phone],
+    });
+    const { response, data } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/stk-push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
+      body: JSON.stringify({
+        amount,
+        phone_number: phone,
+        account_reference: paymentId,
+        callback_url: PAYMENT_CALLBACK_URL,
+      }),
+    });
+    if (!response.ok || !data.success) {
+      await db.execute({
+        sql: `UPDATE guest_donations SET status = 'FAILED', result_desc = ? WHERE id = ?`,
+        args: [String(data.message || 'The payment provider rejected the payment prompt.').slice(0, 500), paymentId],
+      });
+      return res.status(502).json({ success: false, message: data.message || 'The payment provider rejected the payment prompt.' });
+    }
+    const gatewayData = data.data || data;
+    await db.execute({
+      sql: `UPDATE guest_donations SET checkout_request_id = ?, merchant_request_id = ? WHERE id = ?`,
+      args: [
+        gatewayData.CheckoutRequestID || gatewayData.checkout_request_id || null,
+        gatewayData.MerchantRequestID || gatewayData.merchant_request_id || null,
+        paymentId,
+      ],
+    });
+    return res.json({
+      success: true,
+      message: 'Payment prompt sent.',
+      data: { payment_id: paymentId, amount },
+    });
+  } catch (error) {
+    if (paymentId) {
+      await db.execute({
+        sql: `UPDATE guest_donations SET status = 'FAILED', result_desc = ? WHERE id = ? AND status = 'PENDING'`,
+        args: [String(error.message || 'Payment provider unavailable').slice(0, 500), paymentId],
+      }).catch((databaseError) => console.error('Could not mark donation payment failed:', databaseError.message));
+    }
+    return res.status(error.status || 500).json({ success: false, message: error.message || 'Could not start payment.' });
+  }
+});
+
+app.get('/api/guest/donations/:id/verify', async (req, res) => {
+  const donation = (await db.execute({
+    sql: 'SELECT * FROM guest_donations WHERE id = ?',
+    args: [req.params.id],
+  })).rows[0];
+  if (!donation) return res.status(404).json({ success: false, message: 'Payment not found.' });
+  if (donation.status !== 'PENDING') {
+    return res.json({
+      success: donation.status === 'SUCCESSFUL',
+      message: donation.result_desc,
+      data: { status: donation.status, resultCode: donation.result_code },
+    });
+  }
+  if (donation.result_code === null || donation.result_code === undefined) {
+    return res.json({ success: true, data: { status: 'PENDING' } });
+  }
+  const resultCode = Number(donation.result_code);
+  const status = resultCode === 0 ? 'SUCCESSFUL' : resultCode === 1032 ? 'CANCELLED' : 'FAILED';
+  await db.execute({
+    sql: `UPDATE guest_donations SET status = ? WHERE id = ? AND status = 'PENDING'`,
+    args: [status, donation.id],
+  });
+  return res.json({
+    success: status === 'SUCCESSFUL',
+    message: donation.result_desc,
+    data: { status, resultCode },
+  });
 });
 
 app.post('/api/properties/:id/activity', optionalAuth, async (req, res) => {
@@ -1509,6 +1826,9 @@ app.post('/api/properties/:id/activity', optionalAuth, async (req, res) => {
 app.post('/api/payments/initiate', requireAuth, async (req, res) => {
   let paymentId = null;
   try {
+    if (!PAYMENT_CALLBACK_SECRET) {
+      return res.status(503).json({ success: false, message: 'Payment confirmation is not configured. Contact Lodora support.' });
+    }
     const { purpose, plan_id, priority_plan_id, property_id, phone_number, new_photo } = req.body;
     const phone = normalizePhone(phone_number || req.user.call_phone || req.user.phone);
     const cfg = await getConfig();
@@ -1535,7 +1855,7 @@ app.post('/api/payments/initiate', requireAuth, async (req, res) => {
       amount = Number(cfg.add_photo_price || 30);
     } else if (purpose === 'CONTACT_UNLOCK') {
       const property = (await db.execute({
-        sql: `SELECT id, property_type, property_types_json, contact_hidden, expires_at
+        sql: `SELECT id, property_type, property_types_json, contact_hidden, contact_unlock_price, expires_at
               FROM properties
               WHERE id = ? AND approval_status = 'APPROVED'
                 AND availability_status IN ('AVAILABLE', 'OCCUPIED')`,
@@ -1572,12 +1892,26 @@ app.post('/api/payments/initiate', requireAuth, async (req, res) => {
     const { response: stkRes, data: stkData } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/stk-push`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
-      body: JSON.stringify({ amount, phone_number: phone }),
+      body: JSON.stringify({
+        amount,
+        phone_number: phone,
+        account_reference: paymentId,
+        callback_url: PAYMENT_CALLBACK_URL,
+      }),
     });
     if (!stkRes.ok || !stkData.success) {
       await db.execute({ sql: `UPDATE payments SET status = 'FAILED' WHERE id = ?`, args: [paymentId] });
       return res.status(502).json({ success: false, message: stkData.message || 'The payment provider rejected the payment prompt.' });
     }
+    const gatewayData = stkData.data || stkData;
+    await db.execute({
+      sql: `UPDATE payments SET checkout_request_id = ?, merchant_request_id = ? WHERE id = ?`,
+      args: [
+        gatewayData.CheckoutRequestID || gatewayData.checkout_request_id || null,
+        gatewayData.MerchantRequestID || gatewayData.merchant_request_id || null,
+        paymentId,
+      ],
+    });
 
     return res.json({ success: true, message: 'STK Push sent', data: { payment_id: paymentId, amount } });
   } catch (error) {
@@ -1602,13 +1936,9 @@ app.get('/api/payments/:id/verify', requireAuth, async (req, res) => {
       return res.json({ success: true, data: { status: 'SUCCESSFUL', resultCode: 0 } });
     }
 
-    const { data: statusData } = await fetchUpstreamJson(`${PAYMENT_GATEWAY_URL}/api/status`, {
-      headers: { 'ngrok-skip-browser-warning': 'true' },
-    });
-
-    if (statusData.status === true && statusData.response) {
-      const code = Number(statusData.response.ResultCode);
-      const desc = statusData.response.ResultDesc || '';
+    if (payment.result_code !== null && payment.result_code !== undefined) {
+      const code = Number(payment.result_code);
+      const desc = payment.result_desc || '';
       if (code === 0) {
         const now = new Date();
         let expiresAt = null;
@@ -1728,7 +2058,16 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     FROM guest_contact_payments guest
     ORDER BY guest.created_at DESC
   `)).rows;
-  const payments = [...accountPayments, ...guestPayments]
+  const donationPayments = (await db.execute(`
+    SELECT donation.id, NULL AS user_id, donation.purpose, NULL AS plan_id,
+           NULL AS priority_plan_id, NULL AS property_id, NULL AS pending_photo_data,
+           donation.amount, 'KES' AS currency, donation.phone_number, donation.status,
+           donation.result_code, donation.result_desc, NULL AS expires_at, donation.created_at,
+           'Visitor' AS account_name, donation.purpose AS payment_reason, NULL AS property_title
+    FROM guest_donations donation
+    ORDER BY donation.created_at DESC
+  `)).rows;
+  const payments = [...accountPayments, ...guestPayments, ...donationPayments]
     .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
   const reports = (await db.execute(`
     SELECT r.*, p.title AS property_title, p.availability_status AS property_status
@@ -1770,9 +2109,19 @@ app.patch('/api/admin/properties/:id/approve', requireAdmin, async (req, res) =>
 });
 
 app.patch('/api/admin/properties/:id/reject', requireAdmin, async (req, res) => {
-  await db.execute({
-    sql: `UPDATE properties SET approval_status = 'REJECTED', availability_status = 'PAUSED' WHERE id = ?`,
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason || reason.length > 2000) {
+    return res.status(400).json({ success: false, message: 'Enter a rejection reason (up to 2000 characters).' });
+  }
+  const existing = (await db.execute({
+    sql: 'SELECT id FROM properties WHERE id = ?',
     args: [req.params.id],
+  })).rows[0];
+  if (!existing) return res.status(404).json({ success: false, message: 'Listing not found.' });
+  await db.execute({
+    sql: `UPDATE properties SET approval_status = 'REJECTED', availability_status = 'PAUSED',
+          rejection_reason = ? WHERE id = ?`,
+    args: [reason, req.params.id],
   });
   return res.json({ success: true, message: 'Property rejected' });
 });
@@ -1803,6 +2152,15 @@ app.put('/api/admin/properties/:id', requireAdmin, async (req, res) => {
   if (!existing) return res.status(404).json({ success: false, message: 'Listing not found.' });
 
   const body = req.body || {};
+  const contactUnlockPriceValue = body.contact_unlock_price === undefined
+    ? existing.contact_unlock_price
+    : body.contact_unlock_price === '' || body.contact_unlock_price === null
+      ? null
+      : Number(body.contact_unlock_price);
+  if (contactUnlockPriceValue !== null
+    && (!Number.isFinite(contactUnlockPriceValue) || contactUnlockPriceValue < 1 || contactUnlockPriceValue > 1000000)) {
+    return res.status(400).json({ success: false, message: 'A listing-specific contact unlock price must be between KES 1 and KES 1,000,000, or blank to use the default.' });
+  }
   const title = String(body.title ?? existing.title).trim();
   if (!title) return res.status(400).json({ success: false, message: 'A listing name is required.' });
   const currentTypes = normalizePropertyTypes(JSON.parse(existing.property_types_json || '[]'), existing.property_type);
@@ -1828,6 +2186,12 @@ app.put('/api/admin/properties/:id', requireAdmin, async (req, res) => {
   const approvalStatus = body.approval_status ?? existing.approval_status;
   if (!['PENDING_APPROVAL', 'APPROVED', 'REJECTED'].includes(approvalStatus)) {
     return res.status(400).json({ success: false, message: 'Select a valid approval status.' });
+  }
+  const rejectionReason = approvalStatus === 'REJECTED'
+    ? String(body.rejection_reason ?? existing.rejection_reason ?? '').trim()
+    : '';
+  if (approvalStatus === 'REJECTED' && !rejectionReason) {
+    return res.status(400).json({ success: false, message: 'Enter a rejection reason before rejecting this listing.' });
   }
   const startsFreeContactPeriod = existing.approval_status !== 'APPROVED' && approvalStatus === 'APPROVED';
   const freeContactExpiry = startsFreeContactPeriod
@@ -1881,7 +2245,8 @@ app.put('/api/admin/properties/:id', requireAdmin, async (req, res) => {
       description = ?, target_tenants_desc = ?, min_rent = ?, max_rent = ?, monthly_rent = ?, rent_period = ?, type_pricing_json = ?,
       deposit = ?, county = ?, town = ?, estate = ?, pin_lat = ?, pin_lng = ?, pin_label = ?,
       bedrooms = ?, bathrooms = ?, furnished_status = ?, amenities_json = ?, images_json = ?,
-      contact_phone = ?, contact_whatsapp = ?, contact_hidden = ?, expires_at = ?, approval_status = ?, availability_status = ?
+      contact_phone = ?, contact_whatsapp = ?, contact_hidden = ?, contact_unlock_price = ?,
+      expires_at = ?, approval_status = ?, rejection_reason = ?, availability_status = ?
       WHERE id = ?`,
     args: [
       title,
@@ -1907,8 +2272,10 @@ app.put('/api/admin/properties/:id', requireAdmin, async (req, res) => {
       String(body.contact_phone ?? existing.contact_phone).trim(),
       String(body.contact_whatsapp ?? existing.contact_whatsapp).trim(),
       contactHiddenValue ? 1 : 0,
+      contactUnlockPriceValue,
       freeContactExpiry,
       approvalStatus,
+      rejectionReason,
       availabilityStatus,
       req.params.id,
     ],
@@ -2097,10 +2464,11 @@ app.put('/api/admin/config', requireAdmin, async (req, res) => {
     add_photo_price: { min: 1, max: 1000000 },
     free_posts_allowed: { min: 1, max: 100, integer: true },
     free_post_duration_days: { min: 1, max: 3650, integer: true },
+    default_contact_unlock_price: { min: 1, max: 1000000 },
   };
   const body = req.body || {};
-  const entries = Object.entries(body).filter(([key]) => key !== 'contact_unlock_prices');
-  if (!entries.length && body.contact_unlock_prices === undefined) {
+  const entries = Object.entries(body);
+  if (!entries.length) {
     return res.status(400).json({ success: false, message: 'Invalid configuration values.' });
   }
   if (entries.some(([key, value]) => {
@@ -2111,23 +2479,7 @@ app.put('/api/admin/config', requireAdmin, async (req, res) => {
   })) {
     return res.status(400).json({ success: false, message: 'Invalid configuration values.' });
   }
-  let contactPricesEntry = null;
-  if (body.contact_unlock_prices !== undefined) {
-    const prices = body.contact_unlock_prices;
-    if (!prices || typeof prices !== 'object' || Array.isArray(prices)
-      || Object.keys(prices).length !== PROPERTY_TYPES.length
-      || PROPERTY_TYPES.some((type) => {
-        const price = Number(prices[type]);
-        return !Object.hasOwn(prices, type) || !Number.isFinite(price) || price < 1 || price > 1000000;
-      })) {
-      return res.status(400).json({ success: false, message: 'Set a valid contact unlock amount for every listing type.' });
-    }
-    contactPricesEntry = ['contact_unlock_prices', JSON.stringify(
-      Object.fromEntries(PROPERTY_TYPES.map((type) => [type, Number(prices[type])])),
-    )];
-  }
-  const configEntries = contactPricesEntry ? [...entries, contactPricesEntry] : entries;
-  await db.batch(configEntries.map(([key, value]) => ({
+  await db.batch(entries.map(([key, value]) => ({
       sql: `INSERT INTO system_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       args: [key, String(value)],
   })), 'write');
