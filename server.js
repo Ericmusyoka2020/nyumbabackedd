@@ -467,6 +467,14 @@ function contactUnlockPrice(property, config) {
   return Number.isFinite(price) && price >= 1 ? price : DEFAULT_CONTACT_UNLOCK_PRICE;
 }
 
+function paymentFailureReason(resultCode, description) {
+  const providerMessage = String(description || '').trim();
+  if (providerMessage) return providerMessage;
+  if (Number(resultCode) === 1032) return 'Payment was cancelled on your phone.';
+  if (Number(resultCode) === 2001) return 'M-Pesa rejected the PIN. Check the PIN and try again.';
+  return `M-Pesa reported payment failure (result code ${resultCode}).`;
+}
+
 function normalizeRentPricing(input, propertyTypes, fallback = {}) {
   if (input !== undefined && (!input || typeof input !== 'object' || Array.isArray(input))) {
     return { error: 'Enter rent details for every selected property type.' };
@@ -810,12 +818,13 @@ app.post('/api/auth/firebase-session', async (req, res) => {
     let userId = existing?.id;
     if (existing) {
       await db.execute({
-        sql: `UPDATE users SET firebase_uid = ?, email = ?, full_name = ?,
+        sql: `UPDATE users SET firebase_uid = ?, email = ?,
+              full_name = CASE WHEN TRIM(COALESCE(full_name, '')) = '' THEN ? ELSE full_name END,
               phone = COALESCE(NULLIF(phone, ''), NULLIF(?, '')),
               call_phone = COALESCE(NULLIF(call_phone, ''), NULLIF(?, '')),
               whatsapp_phone = COALESCE(NULLIF(whatsapp_phone, ''), NULLIF(?, ''))
               WHERE id = ?`,
-        args: [uid, email, fullName || existing.full_name, phone, phone, phone, existing.id],
+        args: [uid, email, fullName, phone, phone, phone, existing.id],
       });
     } else {
       userId = crypto.randomUUID();
@@ -1685,7 +1694,7 @@ app.get('/api/guest/contact-payments/:id/verify', async (req, res) => {
       return res.json({ success: true, data: { status: 'PENDING' } });
     }
     const resultCode = Number(payment.result_code);
-    const resultDesc = String(payment.result_desc || '');
+    const resultDesc = paymentFailureReason(resultCode, payment.result_desc);
     if (resultCode === 0) {
       await db.execute({
         sql: `UPDATE guest_contact_payments SET status = 'SUCCESSFUL' WHERE id = ? AND status = 'PENDING'`,
@@ -1778,7 +1787,9 @@ app.get('/api/guest/donations/:id/verify', async (req, res) => {
   if (donation.status !== 'PENDING') {
     return res.json({
       success: donation.status === 'SUCCESSFUL',
-      message: donation.result_desc,
+      message: donation.status === 'SUCCESSFUL'
+        ? donation.result_desc
+        : paymentFailureReason(donation.result_code, donation.result_desc),
       data: { status: donation.status, resultCode: donation.result_code },
     });
   }
@@ -1793,7 +1804,9 @@ app.get('/api/guest/donations/:id/verify', async (req, res) => {
   });
   return res.json({
     success: status === 'SUCCESSFUL',
-    message: donation.result_desc,
+    message: status === 'SUCCESSFUL'
+      ? donation.result_desc
+      : paymentFailureReason(resultCode, donation.result_desc),
     data: { status, resultCode },
   });
 });
@@ -2025,7 +2038,8 @@ app.get('/api/payments/:id/verify', requireAuth, async (req, res) => {
         sql: `UPDATE payments SET status = ?, result_code = ?, result_desc = ? WHERE id = ?`,
         args: [finalStatus, code, desc, payment.id],
       });
-      return res.json({ success: false, message: desc, data: { status: finalStatus, resultCode: code, resultDesc: desc } });
+      const failureReason = paymentFailureReason(code, desc);
+      return res.json({ success: false, message: failureReason, data: { status: finalStatus, resultCode: code, resultDesc: failureReason } });
     }
 
     return res.json({ success: true, data: { status: 'PENDING' } });
