@@ -51,7 +51,7 @@ app.use(helmet());
 const allowedOrigins = [
   'https://house.stackcrafts.com',
   'https://house.stackcrafts.com',
-  'https://rent.stackcrafts.com',
+  'https://lodora.stackcrafts.com',
   'https://main.xyz',
 ];
 app.use(cors({
